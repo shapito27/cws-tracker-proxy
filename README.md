@@ -221,6 +221,149 @@ curl -H "X-API-Key: dev-test-key" \
 
 ---
 
+## Self-hosting without Cloudflare
+
+You don't need a Cloudflare account to run this proxy. The Worker is built almost entirely on web-standard APIs (`fetch`, `Request`/`Response`, `URL`, `AbortController`); the only Cloudflare-specific dependency is the Cache API (`caches.default`), and caching is a best-effort optimization, not required for correctness.
+
+Three ways to run it off Cloudflare:
+
+| Option | Code changes | Caching | Best for | Production-grade |
+|--------|-------------|---------|----------|------------------|
+| **A. `workerd`** | none | off (needs cache stub) | faithful self-host, same runtime | ✅ |
+| **B. `wrangler dev`** | none | in-memory (works) | quick personal use / testing | ⚠️ dev server |
+| **C. Node / Deno** | one entry file | in-memory polyfill | a normal server process you operate | ✅ |
+
+> **Two things every self-host needs that Cloudflare gives you for free:**
+> 1. **HTTPS.** The extension calls the proxy over `https://`. Run a reverse proxy in front of the HTTP port — [Caddy](https://caddyserver.com) is easiest (automatic Let's Encrypt TLS). Plain `http://` works for `localhost` testing only.
+> 2. **A process manager** (systemd, pm2, Docker) so it restarts on crash/reboot.
+>
+> One upside of single-process self-hosting: the in-memory **rate limiter and cache actually persist** across requests, instead of resetting per-isolate like on Cloudflare's edge.
+
+### Option A — `workerd` (Cloudflare's open-source runtime)
+
+[`workerd`](https://github.com/cloudflare/workerd) is the same runtime that powers Cloudflare Workers, released as a standalone open-source binary (Apache-2.0). It runs the **exact same `src/index.ts`** — no source changes.
+
+```bash
+# 1. Bundle the TypeScript Worker to a single JS module
+npx wrangler deploy --dry-run --outdir dist     # -> dist/index.js
+
+# 2. Install the runtime
+npm install -D workerd
+```
+
+The Worker uses the Cache API (`caches.default`), and **standalone `workerd` throws `No Cache was configured` unless you give it a cache backend** — so you must wire one up or every authed request 500s. The simplest backend is a tiny "null cache": reads always miss, writes are discarded (caching is effectively off, but the Worker runs correctly). Create `nullcache.js`:
+
+```js
+// Minimal Cache API backend: every read misses, every write is discarded.
+export default { async fetch() { return new Response(null, { status: 504 }); } };
+```
+
+Create `workerd.capnp` (keep it in the same directory as `nullcache.js` and `dist/` — `embed` paths resolve relative to the `.capnp` file):
+
+```capnp
+using Workerd = import "/workerd/workerd.capnp";
+
+const config :Workerd.Config = (
+  services = [
+    (name = "main",      worker = .proxy),
+    (name = "nullcache", worker = .nullcache),
+  ],
+  sockets = [ (name = "http", address = "*:8787", http = (), service = "main") ],
+);
+
+const proxy :Workerd.Worker = (
+  modules = [ (name = "index.js", esModule = embed "dist/index.js") ],
+  bindings = [
+    (name = "API_KEYS",    fromEnvironment = "API_KEYS"),
+    (name = "ENVIRONMENT", text = "production"),
+  ],
+  cacheApiOutbound   = "nullcache",          # required, else caches.default throws
+  compatibilityDate  = "2024-12-30",
+  compatibilityFlags = ["nodejs_compat"],
+);
+
+const nullcache :Workerd.Worker = (
+  modules = [ (name = "nullcache.js", esModule = embed "nullcache.js") ],
+  compatibilityDate = "2024-12-30",
+);
+```
+
+Run it:
+
+```bash
+API_KEYS="$(openssl rand -hex 32)" npx workerd serve workerd.capnp
+```
+
+Outbound `fetch` to Chrome Web Store works out of the box. Want real caching instead of the stub? Point `cacheApiOutbound` at a proper cache backend — see the [workerd config samples](https://github.com/cloudflare/workerd/tree/main/samples).
+
+### Option B — `wrangler dev` as a server (quickest)
+
+The same dev server you use locally can listen on all interfaces. Zero code changes, and caching works (Miniflare implements the Cache API in memory).
+
+```bash
+# Put your key in .dev.vars (gitignored):  API_KEYS=your-long-random-secret
+npx wrangler dev --ip 0.0.0.0 --port 8787
+```
+
+Convenient for personal use, but `wrangler dev` is a **development** server — no graceful restarts, not hardened for hostile traffic. Keep it behind Caddy/nginx + a firewall, or prefer Option A/C for anything serious.
+
+### Option C — Node.js (or Deno) process
+
+For a conventional server you already operate. The Worker's handler is already `(request, env, ctx) => Response`, so you only add a thin entry file that supplies `env` from `process.env`, a `ctx` shim, and a tiny `caches.default` polyfill (the one API Node lacks).
+
+```bash
+npm install @hono/node-server tsx   # web-standard HTTP server + TypeScript runner (Node 18+)
+```
+
+Create `server.node.ts`:
+
+```ts
+import { serve } from '@hono/node-server';
+import worker from './src/index';
+
+// Workers' `caches.default` isn't in Node — minimal in-memory polyfill.
+// (Ignores TTL; swap for an LRU/Redis if you want real expiry.)
+const store = new Map<string, Response>();
+(globalThis as any).caches = {
+  default: {
+    async match(req: Request | string) {
+      const hit = store.get(typeof req === 'string' ? req : req.url);
+      return hit ? hit.clone() : undefined;
+    },
+    async put(req: Request | string, res: Response) {
+      store.set(typeof req === 'string' ? req : req.url, res.clone());
+    },
+  },
+};
+
+const env = {
+  API_KEYS: process.env.API_KEYS ?? '',
+  ENVIRONMENT: process.env.ENVIRONMENT ?? 'production',
+};
+const ctx = {
+  waitUntil: (p: Promise<unknown>) => void Promise.resolve(p).catch(() => {}),
+  passThroughOnException() {},
+};
+
+const port = Number(process.env.PORT ?? 8787);
+serve({ fetch: (request) => worker.fetch(request, env as any, ctx as any), port });
+console.log(`CWS proxy listening on http://localhost:${port}`);
+```
+
+Run it (no build step — `tsx` runs TypeScript directly):
+
+```bash
+API_KEYS="$(openssl rand -hex 32)" npx tsx server.node.ts
+```
+
+**Deno** works the same way: keep the same polyfill and `env`/`ctx` shims, then `Deno.serve(req => worker.fetch(req, env, ctx))` and run with `deno run --allow-net --allow-env`.
+
+Everything else — CWS fetching, batchexecute pagination, the in-memory rate limiter, CORS, auth, input validation — is runtime-agnostic and runs unchanged.
+
+Whichever option you pick, point the extension's **Proxy URL** at your server's public HTTPS address and set **Proxy API Key** to your `API_KEYS` value, exactly as in the Cloudflare setup.
+
+---
+
 ## API Reference
 
 ### Endpoints

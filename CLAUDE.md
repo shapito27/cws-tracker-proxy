@@ -35,7 +35,7 @@ Search results beyond page 1 use the CWS `batchexecute` RPC endpoint (no URL-bas
 
 ## Tech Stack
 
-- **Runtime:** Cloudflare Workers (V8 isolates, NOT Node.js)
+- **Runtime:** Cloudflare Workers (V8 isolates, NOT Node.js). Only Cloudflare-specific API used is `caches.default`; everything else is web-standard, so it also self-hosts on `workerd`, `wrangler dev`, or a Node/Deno process — see README "Self-hosting without Cloudflare".
 - **Deploy:** Wrangler CLI (always use `npx wrangler`, never bare `wrangler`)
 - **TypeScript:** Strict mode, ES2022, `@cloudflare/workers-types`
 - **Testing:** Vitest with `@cloudflare/vitest-pool-workers` (runs tests inside Workers runtime via Miniflare)
