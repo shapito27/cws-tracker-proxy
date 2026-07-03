@@ -324,6 +324,48 @@ describe('Search endpoint', () => {
   });
 });
 
+describe('Reviews endpoint', () => {
+  it('rejects missing extension ID', async () => {
+    const response = await callWorker(
+      makeRequest('/reviews', { apiKey: 'test-key-1' })
+    );
+    expect(response.status).toBe(400);
+    const body = await getJson(response);
+    expect(body.error).toContain('Missing required parameter: id');
+  });
+
+  it('rejects invalid extension ID format', async () => {
+    const response = await callWorker(
+      makeRequest('/reviews?id=INVALID-ID', { apiKey: 'test-key-1' })
+    );
+    expect(response.status).toBe(400);
+    const body = await getJson(response);
+    expect(body.error).toContain('Invalid extension ID');
+  });
+
+  it('returns a { data } JSON envelope of reviews or 502 when CWS unreachable', async () => {
+    const response = await callWorker(
+      makeRequest('/reviews?id=aliiafckfmihheljnphnkpfhlnnjmkgk', {
+        apiKey: 'test-key-1',
+      })
+    );
+    const body = await getJson(response);
+
+    if (response.status === 200) {
+      // Network available — `data` must be a JSON string parsing to an array
+      // whose [1] element is the review list.
+      expect(typeof body.data).toBe('string');
+      const parsed = JSON.parse(body.data as string);
+      expect(Array.isArray(parsed)).toBe(true);
+      expect(Array.isArray(parsed[1])).toBe(true);
+      expect(body.url).toContain('/reviews');
+    } else {
+      expect(response.status).toBe(502);
+      expect(body.error).toContain('CWS fetch failed');
+    }
+  });
+});
+
 describe('Routing', () => {
   it('returns 404 for unknown paths', async () => {
     const response = await callWorker(

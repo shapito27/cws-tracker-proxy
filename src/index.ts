@@ -660,6 +660,123 @@ async function handleAutocomplete(
   }
 }
 
+// --- Reviews (AF_initDataCallback ds:1 extraction) ---
+
+/**
+ * Extract the raw JSON substring of an `AF_initDataCallback` data array for a
+ * given key (e.g. 'ds:1') from CWS HTML. Bracket-matches while respecting
+ * strings/escapes. Returns the JSON string, or null if the key is not present.
+ */
+function extractCallbackArray(html: string, key: string): string | null {
+  const pattern = `AF_initDataCallback({key: '${key}',`;
+  const startIdx = html.indexOf(pattern);
+  if (startIdx === -1) return null;
+
+  const dataMarker = 'data:';
+  const dataStart = html.indexOf(dataMarker, startIdx);
+  if (dataStart === -1 || dataStart - startIdx > 200) return null;
+
+  const jsonStart = html.indexOf('[', dataStart);
+  if (jsonStart === -1) return null;
+
+  let depth = 0;
+  let i = jsonStart;
+  let inString = false;
+  let escape = false;
+
+  for (; i < html.length; i++) {
+    const ch = html[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === '\\') {
+      if (inString) escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '[') depth++;
+    if (ch === ']') {
+      depth--;
+      if (depth === 0) {
+        i++;
+        break;
+      }
+    }
+  }
+
+  if (depth !== 0) return null;
+  return html.substring(jsonStart, i);
+}
+
+/**
+ * Handle a reviews request. Page 1 fetches the extension's `/reviews` page and
+ * extracts the server-rendered `ds:1` array (newest reviews + pagination token +
+ * text-review count), returning it as `{ data }` for the extension's reviews
+ * parser. When the page has no `ds:1` block (e.g. an extension with no reviews),
+ * an empty envelope is returned so the parser yields zero reviews.
+ *
+ * Pagination (`?token=`) is handled by a later phase.
+ */
+async function handleReviews(
+  url: URL,
+  origin: string | null
+): Promise<Response> {
+  const id = url.searchParams.get('id');
+  const hl = url.searchParams.get('hl') || 'en';
+
+  if (!id) {
+    return errorResponse('Missing required parameter: id', 400, origin);
+  }
+  if (!EXTENSION_ID_REGEX.test(id)) {
+    return errorResponse(
+      'Invalid extension ID. Must be 32 lowercase letters.',
+      400,
+      origin
+    );
+  }
+
+  try {
+    const result = await fetchCWS(`${CWS_DETAIL_PATH}/${id}/reviews`, hl);
+
+    // Non-200 (e.g. 404 removed extension) — surface the status; empty data.
+    if (result.status !== 200) {
+      return jsonResponse(
+        {
+          url: `${CWS_BASE}${CWS_DETAIL_PATH}/${id}/reviews?hl=${hl}`,
+          status: result.status,
+          data: JSON.stringify([[''], [], 0]),
+          fetchedAt: new Date().toISOString(),
+        },
+        200,
+        origin
+      );
+    }
+
+    const ds1 = extractCallbackArray(result.body, 'ds:1');
+    return jsonResponse(
+      {
+        url: `${CWS_BASE}${CWS_DETAIL_PATH}/${id}/reviews?hl=${hl}`,
+        status: result.status,
+        data: ds1 ?? JSON.stringify([[''], [], 0]),
+        fetchedAt: new Date().toISOString(),
+      },
+      200,
+      origin
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown error';
+    if (message.includes('aborted')) {
+      return errorResponse('CWS request timed out', 504, origin);
+    }
+    return errorResponse(`CWS fetch failed: ${message}`, 502, origin);
+  }
+}
+
 // --- Route Handlers ---
 
 async function handleDetail(
@@ -860,9 +977,11 @@ export default {
       response = await handleSearch(url, origin);
     } else if (pathname === '/autocomplete') {
       response = await handleAutocomplete(url, origin);
+    } else if (pathname === '/reviews') {
+      response = await handleReviews(url, origin);
     } else {
       response = errorResponse(
-        'Not found. Available endpoints: /detail, /search, /autocomplete, /health',
+        'Not found. Available endpoints: /detail, /search, /reviews, /autocomplete, /health',
         404,
         origin
       );
