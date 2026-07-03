@@ -372,6 +372,8 @@ Whichever option you pick, point the extension's **Proxy URL** at your server's 
 |--------|------|------|-------------|
 | GET | `/detail?id={extensionId}&hl={locale}` | Required | Fetch extension detail page |
 | GET | `/search?q={query}&hl={locale}` | Required | Fetch search results page |
+| GET | `/autocomplete?q={query}&hl={locale}` | Required | Fetch search autocomplete suggestions |
+| GET | `/reviews?id={extensionId}&limit={n}&hl={locale}` | Required | Fetch up to `limit` newest reviews (1–500, default 50) |
 | GET | `/health` | None | Health check |
 
 ### Authentication

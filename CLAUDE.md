@@ -15,6 +15,7 @@ Single-file Worker (`src/index.ts`) handling all routing, auth, rate limiting, c
 | `GET /detail` | Fetch extension detail page | `id` (32-char CWS ID), `hl` (locale) |
 | `GET /search` | Fetch search results (page 1 + pagination) | `q` (query), `hl` (locale), `token` (pagination cursor, optional) |
 | `GET /autocomplete` | Fetch search suggestions | `q` (query), `hl` (locale) |
+| `GET /reviews` | Fetch extension reviews (up to `limit` newest, one call) | `id` (32-char CWS ID), `limit` (1–500, default 50), `hl` (locale) |
 | `GET /health` | Health check (no auth) | none |
 
 ### Security
@@ -27,11 +28,13 @@ Single-file Worker (`src/index.ts`) handling all routing, auth, rate limiting, c
 
 - 5-minute TTL using the Cache API for `/detail` and page-1 `/search`.
 - Session params (`bl` build label, `sid`, `at` CSRF token) for batchexecute cached for 1 hour.
-- **Paginated `/search` (`?token=`) and `/autocomplete` bypass the cache** — results are transient, and the shared CDN cache may ignore query-string differences (page 2 could get page 1's response).
+- **Paginated `/search` (`?token=`), `/autocomplete`, and `/reviews` bypass the cache** — results are transient (and reviews should be fresh for change detection), and the shared CDN cache may ignore query-string differences.
 
 ### Pagination
 
 Search results beyond page 1 use the CWS `batchexecute` RPC endpoint (no URL-based paging). The Worker extracts session params (build label, session ID, CSRF token via `extractSessionParams`) from the initial search-page HTML, then POSTs a batchexecute request with the `zTyKYc` RPC method. Page size is 10 results. `/autocomplete` uses the same endpoint with the `QcU9bc` method (needs only `bl`, no `sid`/`at`). Responses are wrapped in synthetic `AF_initDataCallback` HTML so the extension's page-1 parser handles them unchanged.
+
+**Reviews** use the `x1DgCd` RPC method (discovered via the reviews page's `AF_dataServiceRequests` map). Unlike search, there is **no token/offset pagination** — the request payload `[extensionId, [pageSize], 2, null, null, null, 0]` takes the desired page size in slot `[1]`, and CWS returns up to that many reviews in a **single** call (verified to 500). So `/reviews?limit=N` is one POST with `[N]` as the page size (clamped 1–500, default 50); no `bl`/`sid`/`at` needed (public read-only, like autocomplete). The RPC payload is the same `[[token], [reviews…], textReviewCount]` array the extension's `reviews-v1` parser consumes, returned as `{ data }`.
 
 ## Tech Stack
 
@@ -44,7 +47,7 @@ Search results beyond page 1 use the CWS `batchexecute` RPC endpoint (no URL-bas
 
 ```bash
 cp .dev.vars.example .dev.vars   # First-time local setup: holds API_KEYS secret (gitignored)
-npm test              # Run all tests (24 tests covering auth, CORS, validation, routing, caching)
+npm test              # Run all tests (auth, CORS, validation, routing, detail/search/autocomplete/reviews, caching)
 npm run test:watch    # Watch mode
 npx wrangler dev      # Local dev server on port 8787 (auto-loads .dev.vars)
 npx wrangler deploy   # Deploy to production
@@ -70,6 +73,9 @@ MAX_SEARCH_QUERY        = 200 chars
 SEARCH_PAGE_SIZE        = 10
 SEARCH_RPC_METHOD       = zTyKYc            # /search pagination
 AUTOCOMPLETE_RPC_METHOD = QcU9bc            # /autocomplete
+REVIEWS_RPC_METHOD      = x1DgCd            # /reviews
+REVIEWS_DEFAULT_LIMIT   = 50               # /reviews page size default
+REVIEWS_MAX_LIMIT       = 500              # /reviews page size cap
 ```
 
 ## Rules

@@ -8,6 +8,7 @@
  *   GET /detail?id={extensionId}&hl={locale}
  *   GET /search?q={query}&hl={locale}
  *   GET /autocomplete?q={query}&hl={locale}
+ *   GET /reviews?id={extensionId}&limit={n}&hl={locale}
  *   GET /health
  *
  * Security:
@@ -31,7 +32,11 @@ const CWS_SEARCH_PATH = '/search';
 const BATCHEXECUTE_PATH = '/_/ChromeWebStoreConsumerFeUi/data/batchexecute';
 const SEARCH_RPC_METHOD = 'zTyKYc';
 const AUTOCOMPLETE_RPC_METHOD = 'QcU9bc';
+const REVIEWS_RPC_METHOD = 'x1DgCd';
 const SEARCH_PAGE_SIZE = 10;
+/** Default and max number of reviews to request in a single /reviews RPC call. */
+const REVIEWS_DEFAULT_LIMIT = 50;
+const REVIEWS_MAX_LIMIT = 500;
 
 // Cache key prefix for build label used in batchexecute requests
 const BUILD_LABEL_CACHE_PREFIX = 'https://cws-build-label/';
@@ -660,67 +665,72 @@ async function handleAutocomplete(
   }
 }
 
-// --- Reviews (AF_initDataCallback ds:1 extraction) ---
+// --- Reviews (batchexecute RPC x1DgCd) ---
 
 /**
- * Extract the raw JSON substring of an `AF_initDataCallback` data array for a
- * given key (e.g. 'ds:1') from CWS HTML. Bracket-matches while respecting
- * strings/escapes. Returns the JSON string, or null if the key is not present.
+ * Build the batchexecute URL for the CWS reviews RPC.
+ * Like autocomplete, the reviews RPC is public read-only data and needs no
+ * build label / session params.
  */
-function extractCallbackArray(html: string, key: string): string | null {
-  const pattern = `AF_initDataCallback({key: '${key}',`;
-  const startIdx = html.indexOf(pattern);
-  if (startIdx === -1) return null;
-
-  const dataMarker = 'data:';
-  const dataStart = html.indexOf(dataMarker, startIdx);
-  if (dataStart === -1 || dataStart - startIdx > 200) return null;
-
-  const jsonStart = html.indexOf('[', dataStart);
-  if (jsonStart === -1) return null;
-
-  let depth = 0;
-  let i = jsonStart;
-  let inString = false;
-  let escape = false;
-
-  for (; i < html.length; i++) {
-    const ch = html[i];
-    if (escape) {
-      escape = false;
-      continue;
-    }
-    if (ch === '\\') {
-      if (inString) escape = true;
-      continue;
-    }
-    if (ch === '"') {
-      inString = !inString;
-      continue;
-    }
-    if (inString) continue;
-    if (ch === '[') depth++;
-    if (ch === ']') {
-      depth--;
-      if (depth === 0) {
-        i++;
-        break;
-      }
-    }
-  }
-
-  if (depth !== 0) return null;
-  return html.substring(jsonStart, i);
+function buildReviewsBatchUrl(id: string, hl: string): string {
+  const url = new URL(BATCHEXECUTE_PATH, CWS_BASE);
+  url.searchParams.set('rpcids', REVIEWS_RPC_METHOD);
+  url.searchParams.set('source-path', `/detail/x/${id}/reviews`);
+  url.searchParams.set('hl', hl);
+  url.searchParams.set('soc-app', '1');
+  url.searchParams.set('soc-platform', '1');
+  url.searchParams.set('soc-device', '1');
+  url.searchParams.set('rt', 'c');
+  return url.toString();
 }
 
 /**
- * Handle a reviews request. Page 1 fetches the extension's `/reviews` page and
- * extracts the server-rendered `ds:1` array (newest reviews + pagination token +
- * text-review count), returning it as `{ data }` for the extension's reviews
- * parser. When the page has no `ds:1` block (e.g. an extension with no reviews),
- * an empty envelope is returned so the parser yields zero reviews.
- *
- * Pagination (`?token=`) is handled by a later phase.
+ * Build the f.req POST body for the reviews RPC. `limit` is the page size —
+ * CWS returns up to that many reviews in a single response (verified to 500).
+ * Payload shape: [extensionId, [pageSize], sortOrder, null, null, null, 0].
+ */
+function buildReviewsRpcBody(id: string, limit: number): string {
+  const innerJson = JSON.stringify([id, [limit], 2, null, null, null, 0]);
+  const outerPayload = [[[REVIEWS_RPC_METHOD, innerJson, null, 'generic']]];
+  return `f.req=${encodeURIComponent(JSON.stringify(outerPayload))}&`;
+}
+
+/**
+ * Parse a batchexecute response to extract the reviews data JSON string
+ * (the `[[token], [reviews…], textReviewCount]` array), matching the
+ * length-prefixed chunk format used by search/autocomplete.
+ */
+function parseReviewsBatchResponse(text: string): string {
+  const cleaned = text.replace(/^\)?\]?\}?'?\n/, '');
+  for (const rawLine of cleaned.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || !line.includes(`"${REVIEWS_RPC_METHOD}"`)) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          if (
+            Array.isArray(entry) &&
+            entry[1] === REVIEWS_RPC_METHOD &&
+            typeof entry[2] === 'string'
+          ) {
+            return entry[2];
+          }
+        }
+      }
+    } catch {
+      // Not valid JSON on this line, continue.
+    }
+  }
+  throw new Error(`${REVIEWS_RPC_METHOD} response not found in batchexecute result`);
+}
+
+/**
+ * Handle a reviews request via the CWS reviews RPC (`x1DgCd`). Returns up to
+ * `limit` newest reviews (default 50, max 500) in a single call as `{ data }`
+ * — the same `[[token],[reviews…],count]` array the extension's reviews parser
+ * consumes. When the RPC yields no reviews payload, an empty envelope is
+ * returned so the parser yields zero reviews.
  */
 async function handleReviews(
   url: URL,
@@ -740,29 +750,55 @@ async function handleReviews(
     );
   }
 
-  try {
-    const result = await fetchCWS(`${CWS_DETAIL_PATH}/${id}/reviews`, hl);
+  const rawLimit = parseInt(url.searchParams.get('limit') || '', 10);
+  const limit = Number.isFinite(rawLimit)
+    ? Math.min(Math.max(rawLimit, 1), REVIEWS_MAX_LIMIT)
+    : REVIEWS_DEFAULT_LIMIT;
 
-    // Non-200 (e.g. 404 removed extension) — surface the status; empty data.
-    if (result.status !== 200) {
-      return jsonResponse(
-        {
-          url: `${CWS_BASE}${CWS_DETAIL_PATH}/${id}/reviews?hl=${hl}`,
-          status: result.status,
-          data: JSON.stringify([[''], [], 0]),
-          fetchedAt: new Date().toISOString(),
-        },
-        200,
+  const batchUrl = buildReviewsBatchUrl(id, hl);
+  const body = buildReviewsRpcBody(id, limit);
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), CWS_FETCH_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(batchUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        'User-Agent': USER_AGENT,
+        Accept: '*/*',
+        Origin: CWS_BASE,
+        Referer: `${CWS_BASE}/`,
+        'X-Same-Domain': '1',
+      },
+      body,
+      signal: controller.signal,
+    });
+
+    const responseText = await response.text();
+
+    if (!response.ok) {
+      return errorResponse(
+        `CWS reviews batchexecute returned HTTP ${response.status}`,
+        502,
         origin
       );
     }
 
-    const ds1 = extractCallbackArray(result.body, 'ds:1');
+    let dataJsonString: string;
+    try {
+      dataJsonString = parseReviewsBatchResponse(responseText);
+    } catch {
+      // No reviews payload (e.g. extension with no reviews) — empty envelope.
+      dataJsonString = JSON.stringify([[''], [], 0]);
+    }
+
     return jsonResponse(
       {
         url: `${CWS_BASE}${CWS_DETAIL_PATH}/${id}/reviews?hl=${hl}`,
-        status: result.status,
-        data: ds1 ?? JSON.stringify([[''], [], 0]),
+        status: 200,
+        data: dataJsonString,
         fetchedAt: new Date().toISOString(),
       },
       200,
@@ -771,9 +807,11 @@ async function handleReviews(
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
     if (message.includes('aborted')) {
-      return errorResponse('CWS request timed out', 504, origin);
+      return errorResponse('CWS reviews request timed out', 504, origin);
     }
     return errorResponse(`CWS fetch failed: ${message}`, 502, origin);
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -948,11 +986,12 @@ export default {
     // little from caching anyway.
     const isPaginatedSearch = pathname === '/search' && url.searchParams.has('token');
     const isAutocomplete = pathname === '/autocomplete';
+    const isReviews = pathname === '/reviews';
 
     // Check cache first (skip for paginated search)
     const cache = caches.default;
     const cacheKey = new Request(url.toString(), request);
-    if (!isPaginatedSearch && !isAutocomplete) {
+    if (!isPaginatedSearch && !isAutocomplete && !isReviews) {
       const cachedResponse = await cache.match(cacheKey);
       if (cachedResponse) {
         // Re-add CORS headers since cached response may not have the right origin
@@ -988,7 +1027,7 @@ export default {
     }
 
     // Cache successful responses (skip for paginated search)
-    if (response.status === 200 && !isPaginatedSearch && !isAutocomplete) {
+    if (response.status === 200 && !isPaginatedSearch && !isAutocomplete && !isReviews) {
       const cacheResponse = response.clone();
       const cacheHeaders = new Headers(cacheResponse.headers);
       cacheHeaders.set('Cache-Control', `s-maxage=${CACHE_TTL_SECONDS}`);

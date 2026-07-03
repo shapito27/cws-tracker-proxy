@@ -353,7 +353,7 @@ describe('Reviews endpoint', () => {
 
     if (response.status === 200) {
       // Network available — `data` must be a JSON string parsing to an array
-      // whose [1] element is the review list.
+      // whose [1] element is the review list (the x1DgCd RPC payload).
       expect(typeof body.data).toBe('string');
       const parsed = JSON.parse(body.data as string);
       expect(Array.isArray(parsed)).toBe(true);
@@ -362,6 +362,24 @@ describe('Reviews endpoint', () => {
     } else {
       expect(response.status).toBe(502);
       expect(body.error).toContain('CWS fetch failed');
+    }
+  });
+
+  it('respects the limit page-size param (single-call pagination) or 502', async () => {
+    // uBlock Origin has thousands of reviews; limit=3 must return at most 3.
+    const response = await callWorker(
+      makeRequest('/reviews?id=cjpalhdlnbpafiamejdnhcphjbkeiagm&limit=3', {
+        apiKey: 'test-key-1',
+      })
+    );
+    const body = await getJson(response);
+
+    if (response.status === 200) {
+      const parsed = JSON.parse(body.data as string);
+      expect(Array.isArray(parsed[1])).toBe(true);
+      expect((parsed[1] as unknown[]).length).toBeLessThanOrEqual(3);
+    } else {
+      expect(response.status).toBe(502);
     }
   });
 });
